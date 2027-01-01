@@ -1,0 +1,8 @@
+<Solution>
+  <Project Path="Caldril.Shapes.Model/Caldril.Shapes.Model.csproj" />
+  <Project Path="Caldril.Shapes.Tests/Caldril.Shapes.Tests.csproj" />
+  <Project Path="Caldril.Shapes/Caldril.Shapes.csproj" />
+  <Project Path="Caldril.Storage/Caldril.Storage.csproj" />
+  <Project Path="Caldril.Storage.Model/Caldril.Storage.Model.csproj" />
+  <Project Path="Caldril.Storage.Tests/Caldril.Storage.Tests.csproj" />
+</Solution>

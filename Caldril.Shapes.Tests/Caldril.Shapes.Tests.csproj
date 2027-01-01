@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Caldril.Shapes/Caldril.Shapes.csproj" />
+    <ProjectReference Include="../Caldril.Shapes.Model/Caldril.Shapes.Model.csproj" />
+  </ItemGroup>
+</Project>

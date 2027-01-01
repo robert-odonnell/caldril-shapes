@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="../Caldril.Shapes/Caldril.Shapes.csproj" />
+  </ItemGroup>
+</Project>

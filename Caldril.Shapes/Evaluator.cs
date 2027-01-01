@@ -1,0 +1,240 @@
+namespace Caldril.Shapes;
+
+public sealed class Evaluator(long allowance = long.MaxValue)
+{
+    private readonly long limit = allowance >= 0 ? allowance : throw new ArgumentOutOfRangeException(nameof(allowance));
+
+    public Evaluation<Ty> Describe(Ty expression) => Evaluate(new DescriptionQuery(expression));
+    public Evaluation<Outcome<Listing>> Enumerate(Ty expression, Obj value) => Evaluate(new EnumerationQuery(expression, value));
+    public Evaluation<Outcome<object?>> Project(Ty expression, Obj value) => Evaluate(new ProjectionQuery(expression, value));
+    public Evaluation<MaterialisationPlan> Prepare(Ty expression) => Evaluate(new PreparationQuery(expression));
+    public Evaluation<bool> Contains(Ty expression, Obj candidate) => Evaluate(new ContainsQuery(expression, candidate));
+    public Evaluation<bool> Covers(Ty source, Obj value) => Evaluate(new CoverageQuery(source, value));
+    public Evaluation<ReadSummary> Member(Ty expression, Key key) => Evaluate(new MemberQuery(expression, key));
+    public Evaluation<Answer> Assignable(Ty expression, Ty target, bool fresh = false) =>
+        Assignable(expression, target, fresh ? Ownership.Outer : Ownership.Shared);
+    public Evaluation<Answer> Assignable(Ty expression, Ty target, Ownership ownership) =>
+        Evaluate(new AssignmentQuery(expression, target, ownership));
+
+    public Evaluation<T> Evaluate<T>(Query<T> question)
+    {
+        var meter = new Meter(limit);
+        var source = question.Expression;
+        try
+        {
+            meter.Node();
+            if (question is MemberQuery { Key.Kind: KeyKind.Variable })
+                throw new Pause(Pending.Arguments, "Bind the query arguments.");
+            var issue = Validate(source, question is CoverageQuery or EnumerationQuery or PreparationQuery || question is MemberQuery && !Composed(source), meter);
+            if (issue == null && question is AssignmentQuery assignment)
+                issue = Validate(assignment.Target, false, meter);
+            if (issue is Issue denial)
+            {
+                var refusal = Answer.Refuse(denial);
+                return new Resolved<T>(question, meter.Used, question is AssignmentQuery ? (T)(object)refusal : default!, refusal);
+            }
+            (object result, string proof) = question switch
+            {
+                DescriptionQuery => (Algebra.Describe(source, meter), "Collect the complete description."),
+                EnumerationQuery e => (Runtime.EnumerateRows(source, Algebra.Alternatives(source, meter), e.Value, meter), "Observe the ordered result."),
+                ProjectionQuery p => (JsonProjection.Project(Algebra.Describe(source, meter), p.Value), "Project through the result view."),
+                PreparationQuery => (MaterialisationPlan.Build(source, meter), "Prepare grouped operations before reading values."),
+                ContainsQuery c => Membership(source, c.Candidate, meter),
+                CoverageQuery c when source is Formula { Operation: Op.Join or Op.Rest } => Membership(source, c.Value, meter),
+                CoverageQuery c => (Composed(source)
+                    ? Runtime.CoversRows(Algebra.Alternatives(source, meter), c.Value, meter)
+                    : Runtime.CoversValidated(source, c.Value, meter),
+                    "Fitting arms together cover the occupied keys."),
+                MemberQuery m => (Read(source, m.Key, meter), "Read the named alternatives with presence and overwrite rules."),
+                AssignmentQuery a => (Decide(source, Algebra.Describe(a.Target, meter), a.Ownership, meter), "Assignment"),
+                _ => throw new Pause(Pending.Unsupported, "Unknown query.")
+            };
+            return new Resolved<T>(question, meter.Used, (T)result, result as Answer ?? Answer.Proof(source, proof));
+        }
+        catch (Pause pause)
+        {
+            return new Deferred<T>(question, meter.Used, pause.Reason, $"{question.GetType().Name} after {meter.Used.Total} units. {pause.Message}");
+        }
+    }
+
+    private static Issue? Validate(Ty t, bool enumerate, Meter meter)
+    {
+        meter.Node();
+        if (t is Formula f)
+        {
+            if (f.Keys.Any(k => k.Kind == KeyKind.Variable)) throw new Pause(Pending.Arguments, "Bind key variables.");
+            bool copies = f.Operation is Op.Rest or Op.Join;
+            bool preservesNames = f.Operation is Op.Map or Op.Optional or Op.Required or Op.Readonly or Op.Writable;
+            var left = Validate(f.Left, copies || enumerate && preservesNames, meter);
+            if (left != null) return left;
+            if (f.Operation is Op.Join or Op.Meet or Op.Map && f.Right == null)
+                throw new ArgumentException($"{f.Operation} needs two operands.");
+            if (f.Operation is Op.Join or Op.Meet && Validate(f.Right!, f.Operation == Op.Join, meter) is Issue right)
+                return right;
+            if (f.Operation == Op.Map && !TemplateBound(f.Right!, meter))
+                throw new Pause(Pending.Arguments, "Bind the map template.");
+            if (enumerate && !copies && !preservesNames)
+            {
+                bool any = false;
+                foreach (var arm in Algebra.Alternatives(f, meter))
+                {
+                    any = true;
+                    if (Runtime.CanEnumerate(arm, meter).Error is Issue denied) return denied;
+                }
+                if (!any) return Runtime.CanEnumerate(Ty.Never, meter).Error;
+            }
+            return null;
+        }
+        if (t is Union && Composed(t))
+        {
+            foreach (var arm in t.Arms)
+                if (Validate(arm, enumerate, meter) is Issue issue) return issue;
+            return null;
+        }
+        var error = enumerate ? Runtime.CanEnumerate(t, meter).Error : null;
+        if (error?.Reason == Reason.Unresolved || !enumerate && Algebra.Unresolved(t, meter))
+            throw new Pause(Pending.Arguments, "Supply the remaining type or key arguments.");
+        return error;
+    }
+
+    private static bool TemplateBound(Ty t, Meter meter)
+    {
+        meter.Node();
+        return t switch
+        {
+            Variable v => v.Name == "$",
+            Reference r => r.Target.Defined && r.Arguments.All(a => TemplateBound(a, meter)),
+            Sequence s => TemplateBound(s.Item, meter),
+            Union u => u.Options.All(a => TemplateBound(a, meter)),
+            Formula f => !f.Keys.Any(k => k.Kind == KeyKind.Variable) && TemplateBound(f.Left, meter)
+                && (f.Right == null || TemplateBound(f.Right, meter)),
+            View v => !v.Facts.Exclusions.Keys.Any(k => k.Kind == KeyKind.Variable)
+                && v.Ordered.All(m => m.Key.Kind != KeyKind.Variable && TemplateBound(m.Type, meter))
+                && (v.Tail.Value == null || TemplateBound(v.Tail.Value, meter)),
+            _ => true
+        };
+    }
+
+    private static bool Composed(Ty t) => t is Formula or Union { HasFormula: true };
+
+    private static (object, string) Membership(Ty t, Obj candidate, Meter meter)
+    {
+        if (t is Union && Composed(t))
+            return (t.Arms.Any(a => (bool)Membership(a, candidate, meter).Item1), "Membership in any contributing expression.");
+        if (t is not Formula) return (Runtime.Matches(t, candidate, meter), "Test the concrete type constraints.");
+        // Membership checks the result description. Materialisation drops class
+        // constraints, and inherited names are not occupied dictionary entries.
+        if (t is Formula { Operation: Op.Rest, Keys.Length: 0, Left: not Formula } copy &&
+            !candidate.HasInherited && !Composed(copy.Left) && copy.Left.Arms.OfType<View>().All(a =>
+                a.Lineage.IsEmpty && a.Ordered.All(m => m.Kind == MemberKind.Data)))
+            return (Runtime.CoversValidated(copy.Left, candidate, meter), "Plain copy membership follows from fitting and visible coverage.");
+        foreach (var row in Algebra.Alternatives(t, meter))
+            if (Runtime.Matches(row, candidate, meter)) return (true, "A compatible result alternative fits.");
+        return (false, "Exhausted all compatible result alternatives.");
+    }
+
+    private static ReadSummary Read(Ty t, Key k, Meter meter)
+    {
+        meter.Node();
+        if (t is Formula f)
+        {
+            if (f.Operation is Op.Rest or Op.Omit)
+                return f.Keys.Contains(k) ? new(Ty.Never, true) : Read(f.Left, k, meter);
+            if (f.Operation == Op.Keep)
+                return f.Keys.Contains(k) ? Read(f.Left, k, meter) : new(Ty.Never, true);
+            if (f.Operation is Op.Readonly or Op.Writable) return Read(f.Left, k, meter);
+            if (f.Operation == Op.Optional) return Read(f.Left, k, meter) with { MayBeMissing = true };
+            if (f.Operation == Op.Common)
+            {
+                var types = new List<Ty>();
+                bool missing = false;
+                foreach (var arm in Algebra.Alternatives(f.Left, meter))
+                {
+                    meter.Field();
+                    if (arm is not View v || v.Facts.Named(k) is not Member member)
+                        return new(Ty.Never, true);
+                    if (types.Count == 0 && !member.Own) return new(Ty.Never, true);
+                    types.Add(member.Type);
+                    missing |= member.Optional;
+                }
+                return new(Ty.Collect(types, meter), missing || types.Count == 0);
+            }
+            // A union of the original value and constants distributes over
+            // the read summary. A wrapper such as Array<$> must stay per arm.
+            if (f.Operation == Op.Map && f.Right is Ty template &&
+                (template is Atom or Variable || template is Union u &&
+                    u.Options.All(a => a is Atom or Variable { Name: "$" })))
+            {
+                var input = Read(f.Left, k, meter);
+                if (input.Present != Ty.Never)
+                    return input with { Present = Algebra.Substitute(template, new Dictionary<string, Ty> { ["$"] = input.Present }) };
+            }
+            if (f.Operation != Op.Join) return Column(Algebra.Alternatives(f, meter), k, meter);
+            var later = Read(f.Right!, k, meter);
+            if (!later.MayBeMissing) return later;
+            var earlier = Read(f.Left, k, meter);
+            return new(Ty.Or(earlier.Present, later.Present), earlier.MayBeMissing);
+        }
+        if (t is Union && Composed(t))
+        {
+            var summaries = t.Arms.Where(a => a is View or Formula).Select(a => Read(a, k, meter)).ToArray();
+            return new(Ty.Or(summaries.Select(r => r.Present)), summaries.Any(r => r.MayBeMissing));
+        }
+        return Column(t.Arms, k, meter);
+    }
+
+    private static ReadSummary Column(IEnumerable<Ty> arms, Key k, Meter meter)
+    {
+        var choices = new List<Ty>();
+        bool optional = false;
+        foreach (var row in arms.OfType<View>())
+        {
+            meter.Field();
+            var m = row.Facts.Named(k);
+            if (m == null || !m.Own) optional = true;
+            else
+            {
+                optional |= m.Optional;
+                choices.Add(m.Type);
+            }
+        }
+        return new(Ty.Collect(choices, meter), optional || choices.Count == 0);
+    }
+
+    private static Answer Decide(Ty source, Ty target, Ownership own, Meter meter)
+    {
+        if (source is not Formula { Operation: Op.Join or Op.Rest })
+        {
+            meter.Compare();
+            return Safety.Assign(Algebra.Describe(source, meter), target, own, new(meter));
+        }
+
+        // A single readonly scalar constraint depends only on one marginal.
+        // Never infer nested visibility or shared writes from this summary.
+        if (target is View { Ordered: [var field], Tail.Kind: TailKind.Open, Lineage.IsEmpty: true, Frozen: false } v &&
+            field.Readonly && v.Facts.Exclusions.IsEmpty && field.Type.Arms.All(a => a is Atom && a != Ty.Json))
+        {
+            var read = Read(source, field.Key, meter);
+            var column = new View(read.Present == Ty.Never ? [] : [new(field.Key, read.Present, read.MayBeMissing)], Tail.Exact);
+            meter.Compare();
+            var marginal = Safety.Assign(column, target, own, new(meter));
+            // One column does not say which arm a value came from, and an arm is what lasts.
+            if (marginal.Error?.Reason != Reason.Transient) return marginal;
+        }
+
+        Answer? rejected = null;
+        bool pass = false, fail = false;
+        foreach (var row in Algebra.Alternatives(source, meter))
+        {
+            meter.Compare();
+            var answer = Safety.Assign(row, target, own, new(meter));
+            if (answer.Error?.Reason is Reason.Visibility or Reason.SharedWrite or Reason.Silent or Reason.Transient) return answer;
+            if (answer.Status == Status.Refused) rejected ??= answer;
+            pass |= answer.Status != Status.Refused;
+            fail |= answer.Status != Status.Proven;
+        }
+        if (!pass && rejected != null) return rejected;
+        return fail ? Answer.Check(target, TestKind.Fits, "Validate the candidate against the target constraints.")
+            : Answer.Proof(target, "All viable output alternatives satisfy the target.");
+    }
+}
