@@ -9,6 +9,7 @@ internal static partial class Tests
     static void QueryChecks()
     {
         law = 0;
+        Example(FieldUses);
         Example(CoverageChecks);
         CoveragePermutations();
         var evaluator = new Evaluator();

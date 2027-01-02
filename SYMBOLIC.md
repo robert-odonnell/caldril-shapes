@@ -56,6 +56,14 @@ All operations in `Op` have retained forms. `Copy` is rest without exclusions. `
 
 General assignment over transformed views, JSON projection, complete descriptions, and the views required to refit intermediate results can collect full alternatives. These requests can still be exponential. Preparation does not compute a complete output union for a root copy or join. Plan execution and the runtime portion of projection are ordinary observation operations. The evaluator's logical allowance applies to preparation and question-specific traversal, and does not bound getter bodies, JSON traversal or subsequent plan execution.
 
+### Reads and writes through an alias
+
+Use `Readable(receiver, key, expected)` for a single saved data value. A missing field on an exact row contributes `undefined`. An unmentioned field on an open row has no such guarantee. A check tests the saved value at the point of use. It cannot establish a lasting view of the object. Use `Assignable` when the whole object or a reference to it will escape.
+
+Use `Writable(receiver, key, value)` for a particular store. Every possible receiver must have a writable data slot accepting the incoming value. For example, a string can be stored when one receiver takes strings and another takes strings or numbers. A number cannot. Ownership in this query describes the incoming value. A check cannot grant permission to write a readonly field.
+
+The compiler tracks value identity, aliases, effects and the order of operations. Two allocations described by the same type have independent histories. A fresh copy takes its own identity. The queries take immutable descriptions, so no runtime object, compiler symbol or call graph enters their cache keys.
+
 ### Work and evidence
 
 Each request starts at zero. One unit is charged per instrumented node visit, recursive runtime fit, field probe or traversal, attempted row pair, and comparison such as a safety decision or dictionary bound check. The sum is deterministic for fixed inputs and traversal order. A denied next charge returns `Deferred` with work spent, original query and reason. No partial row or tentative verdict escapes. A retry starts over. The allowance measures logical work. Internal costs of individual operations including nested safety checks, intersection, union deduplication and allocation are variable. It supplies neither a memory ceiling nor a deadline.

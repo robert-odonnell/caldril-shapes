@@ -1,0 +1,77 @@
+namespace Caldril.Shapes.Tests;
+
+internal static partial class Tests
+{
+    static void FieldUses()
+    {
+        var evaluator = new Evaluator();
+        var named = new View([new("name", Ty.String)]);
+        var loose = new View([new("name", Ty.Or(Ty.String, Ty.Number))]);
+        var optional = new View([new("name", Ty.String, Optional: true)]);
+        var both = Ty.Or(named, loose);
+        Assert(Done(evaluator.Readable(named, "name", Ty.String)).Value.Status == Status.Proven);
+        Assert(Done(evaluator.Readable(optional, "name", Ty.String)).Value.Status == Status.Check);
+        Assert(Done(evaluator.Readable(optional, "name", Ty.Or(Ty.String, Ty.Undefined))).Value.Status == Status.Proven);
+        Assert(Done(evaluator.Assignable(optional, new View([new("name", Ty.String, Readonly: true)]))).Value.Error?.Reason == Reason.Transient);
+        Assert(Done(evaluator.Readable(both, "name", Ty.String)).Value.Status != Status.Proven);
+        Assert(Done(evaluator.Readable(both, "name", Ty.Or(Ty.Number, Ty.String))).Value.Status == Status.Proven);
+        Assert(Done(evaluator.Readable(named, "hidden", Ty.Number)).Value.Error?.Reason == Reason.Visibility);
+        Assert(Done(evaluator.Readable(new View([], Tail.Exact), "name", Ty.String)).Value.Status == Status.Refused);
+        var snapshot = Done(evaluator.Readable(optional, "name", Ty.String)).Value.Test!;
+        Assert(snapshot.Run("Ada") == null && snapshot.Run(5) != null);
+        var hidden = new View([new("name", Ty.Number)], Tail.Exact);
+        var mask = new View([new("name", Ty.String)], Tail.Exact);
+        var sometimes = Ty.Or(mask, new View([], Tail.Exact));
+        Assert(Done(evaluator.Readable(Symbolic.Join(hidden, mask), "name", Ty.String)).Value.Status == Status.Proven);
+        Assert(Done(evaluator.Readable(Symbolic.Join(hidden, sometimes), "name", Ty.String)).Value.Status == Status.Check);
+        Assert(Done(evaluator.Readable(Symbolic.Remove(mask, "name"), "name", Ty.Undefined)).Value.Status == Status.Proven);
+        Assert(Done(evaluator.Readable(new View([new("name", Ty.String, Kind: MemberKind.Accessor)]),
+            "name", Ty.String)).Value.Error?.Reason == Reason.Visibility);
+
+        Answer Write(Ty row, Ty value) => Done(evaluator.Writable(row, "name", value)).Value;
+        Assert(Write(both, Ty.String).Status == Status.Proven);
+        Assert(Write(both, Ty.Number).Error is { Path: "$.name" });
+        Assert(Write(Ty.Or(loose, named), Ty.Number).Status == Status.Refused);
+        Assert(Write(optional, Ty.String).Status == Status.Proven);
+        Assert(Write(new View([], Tail.Dictionary(Ty.String, writable: true)), Ty.String).Status == Status.Proven);
+        Assert(Write(new View([new("name", Ty.Lit("one"))]), Ty.Lit("one")).Status == Status.Proven);
+        var check = Write(named, Ty.Or(Ty.String, Ty.Number));
+        Assert(check.Status == Status.Check && check.Test != null);
+        Assert(check.Test!.Run("one") == null && check.Test.Run(1) != null);
+
+        Ty[] denied = [new View([]), new View([], Tail.Exact), new View([], Tail.Dictionary(Ty.String)),
+            new View([new("name", Ty.String, Readonly: true)]), new View([new("name", Ty.String)]) { Frozen = true },
+            new View([new("name", Ty.String, Kind: MemberKind.Accessor)]), new View([new("name", Ty.String, Kind: MemberKind.Method)])];
+        foreach (var row in denied)
+        {
+            Assert(Write(row, Ty.String).Status == Status.Refused);
+            Assert(Write(Ty.Or(named, row), Ty.String).Status == Status.Refused);
+        }
+        var nested = new View([new("name", loose)]);
+        Assert(Write(nested, named).Status == Status.Refused);
+        Assert(Done(evaluator.Writable(nested, "name", named, Ownership.Outer)).Value.Status == Status.Proven);
+        var original = new View([new("name", Ty.String, Readonly: true)], Tail.Exact);
+        Assert(Write(Symbolic.Copy(original), Ty.String).Status == Status.Proven);
+        Assert(Write(Symbolic.Remove(original, "name"), Ty.String).Status == Status.Refused);
+        Assert(evaluator.Writable(Ty.Or(named, new View([new("name", Ty.Number)])), "name",
+            Ty.Or(Ty.Number, Ty.String)) is Deferred<Answer> { Reason: Pending.Unsupported });
+        Assert(evaluator.Readable(named, new("K", KeyKind.Variable), Ty.String) is Deferred<Answer> { Reason: Pending.Arguments });
+        Assert(evaluator.Writable(named, new("K", KeyKind.Variable), Ty.String) is Deferred<Answer> { Reason: Pending.Arguments });
+        Assert(evaluator.Writable(named, "name", new Variable("T")) is Deferred<Answer> { Reason: Pending.Arguments });
+        var limited = new Evaluator(1).Writable(named, "name", Ty.String);
+        Assert(limited is Deferred<Answer> { Reason: Pending.Budget });
+        Assert(Done(((Deferred<Answer>)limited).Retry(1000)).Value.Status == Status.Proven);
+
+        // Exact budgets must decide the same way on a cold retry.
+        foreach (var query in new Query<Answer>[] {
+            new ReadQuery(Symbolic.Join(hidden, sometimes), "name", Ty.String),
+            new WriteQuery(both, "name", Ty.String), new WriteQuery(both, "name", Ty.Number) })
+        {
+            var full = Done(evaluator.Evaluate(query));
+            var cut = new Evaluator(full.Work.Total - 1).Evaluate(query);
+            Assert(cut is Deferred<Answer> { Reason: Pending.Budget });
+            var retried = Done(((Deferred<Answer>)cut).Retry(full.Work.Total));
+            Assert(retried.Work == full.Work && retried.Value.Status == full.Value.Status);
+        }
+    }
+}

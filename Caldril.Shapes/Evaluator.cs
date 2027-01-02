@@ -11,6 +11,10 @@ public sealed class Evaluator(long allowance = long.MaxValue)
     public Evaluation<bool> Contains(Ty expression, Obj candidate) => Evaluate(new ContainsQuery(expression, candidate));
     public Evaluation<bool> Covers(Ty source, Obj value) => Evaluate(new CoverageQuery(source, value));
     public Evaluation<ReadSummary> Member(Ty expression, Key key) => Evaluate(new MemberQuery(expression, key));
+    public Evaluation<Answer> Readable(Ty expression, Key key, Ty expected) =>
+        Evaluate(new ReadQuery(expression, key, expected));
+    public Evaluation<Answer> Writable(Ty expression, Key key, Ty value, Ownership ownership = Ownership.Shared) =>
+        Evaluate(new WriteQuery(expression, key, value, ownership));
     public Evaluation<Answer> Assignable(Ty expression, Ty target, bool fresh = false) =>
         Assignable(expression, target, fresh ? Ownership.Outer : Ownership.Shared);
     public Evaluation<Answer> Assignable(Ty expression, Ty target, Ownership ownership) =>
@@ -23,15 +27,22 @@ public sealed class Evaluator(long allowance = long.MaxValue)
         try
         {
             meter.Node();
-            if (question is MemberQuery { Key.Kind: KeyKind.Variable })
+            if (question is MemberQuery { Key.Kind: KeyKind.Variable } or ReadQuery { Key.Kind: KeyKind.Variable }
+                or WriteQuery { Key.Kind: KeyKind.Variable })
                 throw new Pause(Pending.Arguments, "Bind the query arguments.");
             var issue = Validate(source, question is CoverageQuery or EnumerationQuery or PreparationQuery || question is MemberQuery && !Composed(source), meter);
-            if (issue == null && question is AssignmentQuery assignment)
-                issue = Validate(assignment.Target, false, meter);
+            var other = question switch
+            {
+                AssignmentQuery a => a.Target,
+                ReadQuery r => r.Expected,
+                WriteQuery w => w.Value,
+                _ => null,
+            };
+            if (issue == null && other != null) issue = Validate(other, false, meter);
             if (issue is Issue denial)
             {
                 var refusal = Answer.Refuse(denial);
-                return new Resolved<T>(question, meter.Used, question is AssignmentQuery ? (T)(object)refusal : default!, refusal);
+                return new Resolved<T>(question, meter.Used, question is Query<Answer> ? (T)(object)refusal : default!, refusal);
             }
             (object result, string proof) = question switch
             {
@@ -46,6 +57,8 @@ public sealed class Evaluator(long allowance = long.MaxValue)
                     : Runtime.CoversValidated(source, c.Value, meter),
                     "Fitting arms together cover the occupied keys."),
                 MemberQuery m => (Read(source, m.Key, meter), "Read the named alternatives with presence and overwrite rules."),
+                ReadQuery r => (SavedRead(r, meter), "Use the value of a single field read."),
+                WriteQuery w => (Write(w, meter), "Write the supplied value through every possible receiver."),
                 AssignmentQuery a => (Decide(source, Algebra.Describe(a.Target, meter), a.Ownership, meter), "Assignment"),
                 _ => throw new Pause(Pending.Unsupported, "Unknown query.")
             };
@@ -183,14 +196,25 @@ public sealed class Evaluator(long allowance = long.MaxValue)
         return Column(t.Arms, k, meter);
     }
 
-    private static ReadSummary Column(IEnumerable<Ty> arms, Key k, Meter meter)
+    private static ReadSummary Column(IEnumerable<Ty> arms, Key k, Meter meter) =>
+        Column(arms, k, meter, false, out _);
+
+    private static ReadSummary Column(IEnumerable<Ty> arms, Key k, Meter meter, bool plain, out Issue? error)
     {
+        error = null;
         var choices = new List<Ty>();
         bool optional = false;
-        foreach (var row in arms.OfType<View>())
+        foreach (var arm in arms)
         {
+            if (!plain && arm is not View) continue;
             meter.Field();
-            var m = row.Facts.Named(k);
+            var row = arm as View;
+            var m = row?.Facts.Named(k);
+            if (plain && (m == null ? row?.Facts.Absent(k) != true : m.Kind != MemberKind.Data))
+            {
+                error = new(Reason.Visibility, "$." + k, arm, Ty.Unknown, "The receiver does not establish a plain field or its absence.");
+                return new(Ty.Never, true);
+            }
             if (m == null || !m.Own) optional = true;
             else
             {
@@ -199,6 +223,51 @@ public sealed class Evaluator(long allowance = long.MaxValue)
             }
         }
         return new(Ty.Collect(choices, meter), optional || choices.Count == 0);
+    }
+
+    private static Answer SavedRead(ReadQuery query, Meter meter)
+    {
+        ReadSummary field;
+        // A copy materialises data. Query a single key without expanding
+        // a product of input arms. An open receiver must name the field.
+        if (query.Expression is Formula { Operation: Op.Join or Op.Rest })
+            field = Read(query.Expression, query.Key, meter);
+        else
+        {
+            field = Column(Algebra.Alternatives(query.Expression, meter), query.Key, meter, true, out var error);
+            if (error != null) return Answer.Refuse(error);
+        }
+        var value = field.MayBeMissing ? Ty.Collect([field.Present, Ty.Undefined], meter) : field.Present;
+        var answer = Decide(value, Algebra.Describe(query.Expected, meter), Ownership.Shared, meter);
+        return answer.Error is { } issue ? Answer.Refuse(issue with { Path = "$." + query.Key + issue.Path[1..] }) : answer;
+    }
+
+    // A read takes the union of alternatives. A write must satisfy the
+    // slot in each of them. Testing the value can establish membership,
+    // but cannot grant write permission or manufacture a missing slot.
+    private static Answer Write(WriteQuery query, Meter meter)
+    {
+        var path = "$." + query.Key;
+        Answer? check = null;
+        bool found = false;
+        foreach (var arm in Algebra.Alternatives(query.Expression, meter))
+        {
+            meter.Field();
+            if (arm is not View row || row.Facts.Named(query.Key) is not { } slot)
+                return Answer.Refuse(new(Reason.Missing, path, arm, query.Value, "The receiver does not declare this field."));
+            if (row.Frozen || slot.Readonly || slot.Kind != MemberKind.Data)
+                return Answer.Refuse(new(Reason.SharedWrite, path, arm, slot.Type, "The field is not writable data."));
+            found = true;
+            var answer = Decide(query.Value, Algebra.Describe(slot.Type, meter), query.Ownership, meter);
+            if (answer.Error is { } error)
+                return Answer.Refuse(error with { Path = path + error.Path[1..] });
+            if (answer.Status == Status.Proven) continue;
+            if (check != null && check.Test != answer.Test)
+                throw new Pause(Pending.Unsupported, "The receivers require different checks of the stored value.");
+            check = answer;
+        }
+        if (!found) return Answer.Refuse(new(Reason.NoArm, path, query.Expression, query.Value, "No receiver can take the write."));
+        return check ?? Answer.Proof(query.Value, "Every receiver permits this write and can store the value.");
     }
 
     private static Answer Decide(Ty source, Ty target, Ownership own, Meter meter)
