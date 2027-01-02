@@ -5,6 +5,27 @@ internal static partial class Tests
     static void FieldUses()
     {
         var evaluator = new Evaluator();
+        var writes = new ScalarWrites();
+        var choices = Ty.Or(Ty.Lit(1), Ty.Lit(2));
+        Assert(writes.At("k") == Ty.Never && writes.Values == Ty.Never);
+        writes.Include("k", Ty.Lit(1));
+        writes.Include("k", Ty.Lit(2));
+        writes.Include("k", Ty.Lit(1));
+        Assert(Done(evaluator.Assignable(writes.At("k"), choices)).Value.Status == Status.Proven);
+        Assert(Done(evaluator.Assignable(writes.At("k"), Ty.Lit(1))).Value.Status != Status.Proven);
+        for (int i = 0; i < 500; i++) writes.Include("text", Ty.Lit("s" + i));
+        Assert(writes.At("text") == Ty.String);
+        Assert(writes.Values.Arms.Count() == 3 && Safety.Subset(writes.Values, Ty.Or(choices, Ty.String)));
+        Assert(!Safety.Subset(writes.Values, Ty.Or(choices, Ty.Lit("s0"))));
+        writes.IncludeUnknownKey(Ty.Lit(3));
+        Assert(!Safety.Subset(writes.At("k"), choices));
+        Assert(Safety.Subset(Ty.Lit(3), writes.At("text")));
+        Assert(Safety.Subset(Ty.Lit(3), writes.At("unseen")));
+        writes.Include("k", Ty.Number);
+        Assert(writes.At("k") == Ty.Number && writes.Values.Arms.Count() == 2);
+        writes.Include("k", new View([]));
+        Assert(writes.At("k") == Ty.Unknown && writes.Values == Ty.Unknown);
+
         var named = new View([new("name", Ty.String)]);
         var loose = new View([new("name", Ty.Or(Ty.String, Ty.Number))]);
         var optional = new View([new("name", Ty.String, Optional: true)]);
