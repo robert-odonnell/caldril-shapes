@@ -5,6 +5,7 @@ internal static partial class Tests
     static void FieldUses()
     {
         var evaluator = new Evaluator();
+        WideLiteralWrites();
         var writes = new ScalarWrites();
         var choices = Ty.Or(Ty.Lit(1), Ty.Lit(2));
         Assert(writes.At("k") == Ty.Never && writes.Values == Ty.Never);
@@ -122,5 +123,41 @@ internal static partial class Tests
             var retried = Done(((Deferred<Answer>)cut).Retry(full.Work.Total));
             Assert(retried.Work == full.Work && retried.Value.Status == full.Value.Status);
         }
+    }
+
+    static void WideLiteralWrites()
+    {
+        var texts = Enumerable.Range(0, 500).Select(i => Ty.Lit("s" + i)).ToArray();
+        var place = Ty.Or(texts);
+        var writes = new ScalarWrites();
+        foreach (var text in texts) writes.Include("k", text);
+        Assert(writes.At("k") == Ty.String && writes.Values == Ty.String);
+        Assert(writes.At("k", place) == place && writes.ValuesFor(place) == place);
+        Assert(writes.At("missing", place) == Ty.Never);
+        var shortByOne = Ty.Or(texts.Skip(1));
+        Assert(writes.At("k", shortByOne) == Ty.String && writes.ValuesFor(shortByOne) == Ty.String);
+        writes.Include("n", Ty.Lit(3));
+        Assert(writes.At("k", place) == place && !Safety.Subset(writes.ValuesFor(place), place));
+        var mixed = Ty.Or(place, Ty.Lit(3));
+        Assert(writes.ValuesFor(mixed) == mixed);
+        writes.Include("k", Ty.String);
+        Assert(writes.At("k", place) == Ty.String && !Safety.Subset(writes.ValuesFor(mixed), mixed));
+
+        // Each column is small on its own. Their combination widens.
+        var split = new ScalarWrites();
+        var numbers = Enumerable.Range(1, 24).Select(i => Ty.Lit(i)).ToArray();
+        var numeric = Ty.Or(numbers);
+        foreach (var n in numbers.Take(12)) split.Include("n", n);
+        foreach (var n in numbers.Skip(12)) split.IncludeUnknownKey(n);
+        Assert(split.At("n") == Ty.Number && split.At("n", numeric) == numeric);
+        Assert(split.ValuesFor(numeric) == numeric);
+        split.IncludeUnknownKey(Ty.Lit(0));
+        Assert(split.At("n", numeric) == Ty.Number && split.ValuesFor(numeric) == Ty.Number);
+
+        var open = new ScalarWrites();
+        open.IncludeUnknownKey(place);
+        Assert(open.At("n", place) == place && open.ValuesFor(place) == place);
+        open.IncludeUnknownKey(new View([]));
+        Assert(open.At("n", place) == Ty.Unknown && open.ValuesFor(place) == Ty.Unknown);
     }
 }
