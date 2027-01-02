@@ -6,6 +6,7 @@ internal static partial class Tests
     {
         var evaluator = new Evaluator();
         WideLiteralWrites();
+        TaggedInitializers();
         var writes = new ScalarWrites();
         var choices = Ty.Or(Ty.Lit(1), Ty.Lit(2));
         Assert(writes.At("k") == Ty.Never && writes.Values == Ty.Never);
@@ -123,6 +124,45 @@ internal static partial class Tests
             var retried = Done(((Deferred<Answer>)cut).Retry(full.Work.Total));
             Assert(retried.Work == full.Work && retried.Value.Status == full.Value.Status);
         }
+    }
+
+    static void TaggedInitializers()
+    {
+        var evaluator = new Evaluator();
+        var a = new View([new("id", Ty.Lit("x")), new("kind", Ty.Lit("a")), new("n", Ty.Number, true)]);
+        var b = new View([new("id", Ty.Lit("x")), new("kind", Ty.Lit("b")), new("value", Ty.String)]);
+        var input = new View([new("id", Ty.Lit("x")), new("kind", Ty.Lit("a"))], Tail.Exact);
+        var second = new View([new("kind", Ty.Lit("b")), new("value", Ty.String), new("id", Ty.Lit("x"))], Tail.Exact);
+        foreach (var union in new[] { Ty.Or(a, b), Ty.Or(b, a) })
+        {
+            bool Fits(Ty expression) => Done(evaluator.Initializes(expression, union)).Value.Status == Status.Proven;
+            Assert(Fits(input) && Fits(second));
+            Assert(Fits(new View([.. input.Ordered, new("n", Ty.Lit(5))], Tail.Exact)));
+            Assert(!Fits(new View([.. input.Ordered, new("n", Ty.String)], Tail.Exact)));
+            Assert(!Fits(new View(input.Ordered)));
+            Assert(!Fits(new View([new("id", Ty.Lit("x")), new("kind", Ty.Lit("b"))], Tail.Exact)));
+            // Even a compatible hidden value can make "value" in p
+            // select the other arm and give the wrong type for kind.
+            foreach (var extra in new[] { Ty.String, Ty.Number })
+                Assert(!Fits(new View([.. input.Ordered, new("value", extra)], Tail.Exact)));
+            var full = Done(evaluator.Initializes(input, union));
+            var cut = new Evaluator(full.Work.Total - 1).Initializes(input, union);
+            Assert(cut is Deferred<Answer> { Reason: Pending.Budget });
+            var retried = Done(((Deferred<Answer>)cut).Retry(full.Work.Total));
+            Assert(retried.Work == full.Work && retried.Value.Status == Status.Proven);
+        }
+        var same = new View([new("id", Ty.Lit("x")), new("kind", Ty.Lit("a")), new("value", Ty.String)]);
+        Assert(Done(evaluator.Initializes(input, Ty.Or(a, same))).Value.Status != Status.Proven);
+        Assert(Done(evaluator.Writable(Ty.Or(a, b), "n", Ty.Number)).Value.Status == Status.Refused);
+
+        // A tag on the new outer object cannot make its child private.
+        var inner = new View([new("s", Ty.String)]);
+        var loose = new View([new("s", Ty.Or(Ty.String, Ty.Number))]);
+        var nested = new View([new("tag", Ty.Lit(1)), new("child", inner)], Tail.Exact);
+        var other = new View([new("tag", Ty.Lit(2))]);
+        Ty Place(Ty type) => Ty.Or(new View([new("tag", Ty.Lit(1)), new("child", type)]), other);
+        Assert(Done(evaluator.Initializes(nested, Place(inner))).Value.Status == Status.Proven);
+        Assert(Done(evaluator.Initializes(nested, Place(loose))).Value.Status != Status.Proven);
     }
 
     static void WideLiteralWrites()

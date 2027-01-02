@@ -258,6 +258,8 @@ public sealed class Evaluator(long allowance = long.MaxValue)
         var destination = Algebra.Describe(query.Destination, meter);
         var whole = Decide(copy, destination, Ownership.Outer, meter);
         if (whole.Status != Status.Proven || destination.Arms.OfType<View>().Take(2).Count() < 2) return whole;
+        if (query.Expression is View { Tail.Kind: TailKind.Exact, ClassName: null } row &&
+            FullyTagged(row, destination, meter)) return whole;
         foreach (var key in destination.Arms.OfType<View>().SelectMany(v => v.Keys).Distinct())
         {
             var field = Field(destination, key, Read(copy, key, meter), Ownership.Shared, true, meter);
@@ -267,6 +269,44 @@ public sealed class Evaluator(long allowance = long.MaxValue)
                     "A field can expose an incompatible alternative."));
         }
         return whole;
+    }
+
+    // A required literal can select one complete arm. No key may be
+    // hidden from that arm, since testing for it could select another.
+    private static bool FullyTagged(View source, Ty destination, Meter meter)
+    {
+        foreach (var field in source.Ordered)
+        {
+            meter.Field();
+            if (field is not { Kind: MemberKind.Data, Optional: false, Type: Atom { Literal: not null } tag }) continue;
+            View? selected = null;
+            foreach (var arm in destination.Arms)
+            {
+                meter.Field();
+                if (arm is not View { Tail.Kind: TailKind.Open or TailKind.Exact, ClassName: null } row ||
+                    row.Facts.Named(field.Key) is not { Kind: MemberKind.Data, Optional: false, Type: Atom { Literal: not null } value })
+                {
+                    selected = null;
+                    break;
+                }
+                meter.Compare();
+                if (!Algebra.Written(tag, value)) continue;
+                if (selected != null)
+                {
+                    selected = null;
+                    break;
+                }
+                selected = row;
+            }
+            if (selected == null) continue;
+            foreach (var item in source.Ordered)
+            {
+                meter.Field();
+                if (item.Kind != MemberKind.Data || selected.Facts.Named(item.Key) is not { Kind: MemberKind.Data }) return false;
+            }
+            return Decide(source, selected, Ownership.Outer, meter).Status == Status.Proven;
+        }
+        return false;
     }
 
     // A read takes the union of alternatives. A write must satisfy the
