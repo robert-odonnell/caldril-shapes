@@ -13,6 +13,8 @@ public sealed record MemberQuery(Ty Expression, Key Key) : Query<ReadSummary>(Ex
 public sealed record ReadQuery(Ty Expression, Key Key, Ty Expected) : Query<Answer>(Expression);
 // The receiver stays shared. Ownership describes the incoming value.
 public sealed record WriteQuery(Ty Expression, Key Key, Ty Value, Ownership Ownership = Ownership.Shared) : Query<Answer>(Expression);
+// The outer object is new. Nested references still belong to the inputs.
+public sealed record InitializationQuery(Ty Expression, Ty Destination) : Query<Answer>(Expression);
 public sealed record AssignmentQuery(Ty Expression, Ty Target, Ownership Ownership = Ownership.Shared) : Query<Answer>(Expression);
 
 public sealed record ReadSummary(Ty Present, bool MayBeMissing);

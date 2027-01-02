@@ -51,6 +51,33 @@ internal static partial class Tests
         Assert(Write(nested, named).Status == Status.Refused);
         Assert(Done(evaluator.Writable(nested, "name", named, Ownership.Outer)).Value.Status == Status.Proven);
         var original = new View([new("name", Ty.String, Readonly: true)], Tail.Exact);
+        var unnamed = new View([]);
+        var places = Ty.Or(unnamed, optional, original);
+        Answer Initialize(Ty expression, Ty destinations) =>
+            Done(evaluator.Initializes(expression, destinations)).Value;
+        Assert(Initialize(mask, places).Status == Status.Proven);
+        Assert(Initialize(hidden, places).Status != Status.Proven);
+        Assert(Initialize(hidden, Ty.Or(unnamed, loose)).Status == Status.Proven);
+        Assert(Initialize(hidden, Ty.Or(unnamed, loose, optional)).Status == Status.Refused);
+        Assert(Initialize(Symbolic.Join(hidden, mask), places).Status == Status.Proven);
+        Assert(Initialize(Symbolic.Join(hidden, sometimes), places).Status != Status.Proven);
+        Assert(Initialize(sometimes, places).Status != Status.Proven);
+        Assert(Initialize(sometimes, Ty.Or(unnamed, optional)).Status == Status.Proven);
+        Assert(Initialize(Symbolic.Remove(hidden, "name"), optional).Status == Status.Proven);
+        Assert(Initialize(mask, new View([], exclusions: [new("name", Exclusion.Absent)])).Status == Status.Refused);
+        Assert(Initialize(new View([new("name", Ty.Undefined)], Tail.Exact), optional).Status == Status.Refused);
+        var withNumber = new View([new("a", Ty.Number), new("b", Ty.Number)], Tail.Exact);
+        var a = new View([new("a", Ty.Number)]);
+        var b = new View([new("a", Ty.Number), new("b", Ty.String)]);
+        Assert(Initialize(withNumber, a).Status == Status.Proven);
+        Assert(Done(evaluator.Writable(a, "b", Ty.String)).Value.Status == Status.Refused);
+        Assert(Done(evaluator.Assignable(withNumber, Ty.Or(a, b), Ownership.Outer)).Value.Status == Status.Proven);
+        Assert(Initialize(withNumber, Ty.Or(a, b)).Status == Status.Refused);
+        Assert(Initialize(withNumber, Ty.Or(b, a)).Status == Status.Refused);
+        Assert(Initialize(withNumber, Ty.Or(a, new View([new("b", Ty.Number), new("other", Ty.String)]))).Status != Status.Proven);
+        Assert(Initialize(withNumber, Ty.Or(b, new View([new("a", Ty.String), new("b", Ty.Number)]))).Status != Status.Proven);
+        Assert(Initialize(new View([new("name", named)], Tail.Exact), nested).Error?.Reason == Reason.SharedWrite);
+        Assert(Write(places, Ty.String).Status == Status.Refused);
         Assert(Write(Symbolic.Copy(original), Ty.String).Status == Status.Proven);
         Assert(Write(Symbolic.Remove(original, "name"), Ty.String).Status == Status.Refused);
         Assert(evaluator.Writable(Ty.Or(named, new View([new("name", Ty.Number)])), "name",
@@ -65,6 +92,7 @@ internal static partial class Tests
         // Exact budgets must decide the same way on a cold retry.
         foreach (var query in new Query<Answer>[] {
             new ReadQuery(Symbolic.Join(hidden, sometimes), "name", Ty.String),
+            new InitializationQuery(Symbolic.Join(hidden, mask), places),
             new WriteQuery(both, "name", Ty.String), new WriteQuery(both, "name", Ty.Number) })
         {
             var full = Done(evaluator.Evaluate(query));
